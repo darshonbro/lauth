@@ -1,0 +1,12 @@
+{
+  "name": "l-auth-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:server": "pnpm --filter @lauth/server dev",
+    "dev:dashboard": "pnpm --filter @lauth/dashboard dev",
+    "test:server": "pnpm --filter @lauth/server test",
+    "build:dashboard": "pnpm --filter @lauth/dashboard build",
+    "cli": "pnpm --filter @lauth/cli exec tsx src/index.ts"
+  }
+}

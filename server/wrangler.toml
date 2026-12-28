@@ -1,0 +1,32 @@
+name = "l-auth-server"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+TOKEN_SOFT_REFRESH_SECONDS = "21600"
+TOKEN_HARD_EXPIRY_SECONDS = "43200"
+CHALLENGE_TTL_SECONDS = "60"
+KEY_ROTATION_GRACE_SECONDS = "0"
+ABUSE_FLAG_THRESHOLD = "5"
+ABUSE_AUTO_SUSPEND_THRESHOLD = "0"
+ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+
+# Replace database_id after running: wrangler d1 create l_auth_db
+[[d1_databases]]
+binding = "DB"
+database_name = "l_auth_db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "LICENSE_GATE"
+class_name = "LicenseGate"
+
+[[durable_objects.bindings]]
+name = "IP_LIMITER"
+class_name = "IpLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LicenseGate", "IpLimiter"]
