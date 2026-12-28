@@ -26,6 +26,8 @@ interface ChallengeEntry {
 
 interface AbuseWindowState {
   reqTimestamps: number[];
+  computeTimestamps: number[];
+  auditDedupe: Record<string, number>; // reason -> lastLoggedMs (1h window)
   deniedHwids: Record<string, number>; // machine_id -> lastSeenMs (1h window)
   sharingIps: Record<string, Record<string, number>>; // machine_id -> { ip -> lastSeenMs } (1h window)
   cooldownUntilMs: number;
@@ -61,6 +63,8 @@ export class LicenseGate extends DurableObject<Env> {
   private loaded = false;
   private abuse: AbuseWindowState = {
     reqTimestamps: [],
+    computeTimestamps: [],
+    auditDedupe: {},
     deniedHwids: {},
     sharingIps: {},
     cooldownUntilMs: 0,
@@ -72,6 +76,8 @@ export class LicenseGate extends DurableObject<Env> {
     if (savedAbuse) {
       this.abuse = {
         reqTimestamps: savedAbuse.reqTimestamps ?? [],
+        computeTimestamps: savedAbuse.computeTimestamps ?? [],
+        auditDedupe: savedAbuse.auditDedupe ?? {},
         deniedHwids: savedAbuse.deniedHwids ?? {},
         sharingIps: savedAbuse.sharingIps ?? {},
         cooldownUntilMs: savedAbuse.cooldownUntilMs ?? 0,
@@ -128,6 +134,63 @@ export class LicenseGate extends DurableObject<Env> {
     }
   }
 
+  private getCooldownMs(): number {
+    const sec = Number(this.env.ABUSE_COOLDOWN_SECONDS ?? '600');
+    const clamped = Number.isFinite(sec) ? Math.max(10, Math.min(86400, sec)) : 600;
+    return clamped * 1000;
+  }
+
+  private shouldLogAuditDedupe(reason: string, nowMs: number, windowMs = 3600 * 1000): boolean {
+    const cutoff = nowMs - windowMs;
+    for (const [k, ts] of Object.entries(this.abuse.auditDedupe)) {
+      if (ts <= cutoff) delete this.abuse.auditDedupe[k];
+    }
+    const prev = this.abuse.auditDedupe[reason];
+    if (prev !== undefined && prev > cutoff) {
+      return false;
+    }
+    this.abuse.auditDedupe[reason] = nowMs;
+    return true;
+  }
+
+  private async handleComputeQuota(): Promise<Response> {
+    const now = Date.now();
+    const rawLimit = Number(this.env.COMPUTE_PER_LICENSE_PER_MINUTE ?? '30');
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.floor(rawLimit)) : 30;
+    const windowMs = 60 * 1000;
+    const cutoff = now - windowMs;
+
+    this.abuse.computeTimestamps = this.abuse.computeTimestamps.filter((t) => t > cutoff);
+    if (this.abuse.computeTimestamps.length >= limit) {
+      const retryAfter = Math.max(
+        1,
+        Math.ceil((this.abuse.computeTimestamps[0] + windowMs - now) / 1000)
+      );
+      await this.persistState();
+      return Response.json(
+        { status: 'denied', reason: 'compute_rate_limited', retry_after: retryAfter },
+        { status: 429, headers: { 'Retry-After': String(retryAfter) } }
+      );
+    }
+
+    this.abuse.computeTimestamps.push(now);
+    await this.persistState();
+    return Response.json({
+      allowed: true,
+      remaining: limit - this.abuse.computeTimestamps.length,
+    });
+  }
+
+  private async handleAuditDedupe(request: Request): Promise<Response> {
+    const body = (await request.json().catch(() => ({}))) as { reason?: string };
+    const reason = typeof body.reason === 'string' && body.reason.length > 0 ? body.reason : 'unknown';
+    const shouldLog = this.shouldLogAuditDedupe(reason, Date.now());
+    if (shouldLog) {
+      await this.persistState();
+    }
+    return Response.json({ should_log: shouldLog });
+  }
+
   private recordUnauthorizedMachineAttempt(
     machineId: string,
     nowMs: number,
@@ -140,7 +203,7 @@ export class LicenseGate extends DurableObject<Env> {
     this.abuse.deniedHwids[machineId] = nowMs;
     const distinctCount = Object.keys(this.abuse.deniedHwids).length;
     if (distinctCount >= flagThreshold) {
-      this.abuse.cooldownUntilMs = nowMs + 120 * 1000;
+      this.abuse.cooldownUntilMs = nowMs + this.getCooldownMs();
     }
     return distinctCount;
   }
@@ -150,7 +213,7 @@ export class LicenseGate extends DurableObject<Env> {
     ip: string,
     baselineIps: string[],
     nowMs: number,
-    flagThreshold: number
+    cooldownThreshold = 3
   ): { distinctIps: number; isNewIp: boolean; cooldownTriggered: boolean } {
     const oneHourAgo = nowMs - 3600 * 1000;
     const map = this.abuse.sharingIps[machineId] ?? {};
@@ -168,8 +231,8 @@ export class LicenseGate extends DurableObject<Env> {
 
     const distinctIps = Object.keys(map).length;
     let cooldownTriggered = false;
-    if (distinctIps >= flagThreshold) {
-      this.abuse.cooldownUntilMs = nowMs + 120 * 1000;
+    if (distinctIps >= cooldownThreshold) {
+      this.abuse.cooldownUntilMs = nowMs + this.getCooldownMs();
       cooldownTriggered = true;
     }
     return { distinctIps, isNewIp, cooldownTriggered };
@@ -201,6 +264,14 @@ export class LicenseGate extends DurableObject<Env> {
     }
 
     await this.ensureLoaded();
+
+    // F2 / F3: Dedicated per-license compute quota & audit-log dedupe run independently of auth budget
+    if (url.pathname === '/compute-quota') {
+      return this.handleComputeQuota();
+    }
+    if (url.pathname === '/audit-dedupe') {
+      return this.handleAuditDedupe(request);
+    }
 
     const rate = this.checkPerKeyRateLimit(15, 60);
     if (!rate.allowed) {
@@ -243,16 +314,23 @@ export class LicenseGate extends DurableObject<Env> {
     }
 
     if (existing.status === 'revoked' || existing.status === 'suspended') {
-      await this.logAudit(body.project_id, body.license_key, 'challenge_denied', body.ip, {
-        reason: `license_${existing.status}`,
-      });
+      const reason = `license_${existing.status}`;
+      if (this.shouldLogAuditDedupe(reason, nowMs)) {
+        await this.persistState();
+        await this.logAudit(body.project_id, body.license_key, 'challenge_denied', body.ip, {
+          reason,
+        });
+      }
       return Response.json({ status: 'denied', reason: 'license_denied' }, { status: 403 });
     }
 
     if (existing.status === 'expired' || (existing.expires_at !== null && existing.expires_at <= nowSec)) {
-      await this.logAudit(body.project_id, body.license_key, 'challenge_denied', body.ip, {
-        reason: 'license_expired',
-      });
+      if (this.shouldLogAuditDedupe('license_expired', nowMs)) {
+        await this.persistState();
+        await this.logAudit(body.project_id, body.license_key, 'challenge_denied', body.ip, {
+          reason: 'license_expired',
+        });
+      }
       return Response.json({ status: 'denied', reason: 'license_expired' }, { status: 403 });
     }
 
@@ -391,15 +469,15 @@ export class LicenseGate extends DurableObject<Env> {
     const normalizedMachineId = body.hwid.machine_id.toLowerCase();
 
     if (matchedActivation) {
-      // [4] Track distinct IPs for the same (license_id, machine_id) to surface replayed HWID sharing
-      const flagThreshold = Math.max(2, Number(this.env.ABUSE_FLAG_THRESHOLD ?? '5'));
+      // [4] / F5b: Track distinct IPs for the same (license_id, machine_id) to surface replayed HWID sharing.
+      // Flags at >= 2 distinct IPs and triggers configurable cooldown at >= 3 distinct IPs (auto-suspend stays off).
       const baselineIps = [matchedActivation.first_ip, matchedActivation.last_ip].filter(Boolean);
       const ipSignal = this.recordActivationIpSignal(
         matchedActivation.machine_id,
         body.ip,
         baselineIps,
         nowMs,
-        flagThreshold
+        3
       );
       await this.persistState();
 
@@ -424,6 +502,28 @@ export class LicenseGate extends DurableObject<Env> {
       )
         .bind(body.client_version, body.ip, nowSec, matchedActivation.id)
         .run();
+
+      // F5b: Make same-IP sharing visible (log-only, no block) when >= 2 seats use identical HWID in 1h window
+      if (ipSignal.distinctIps === 1) {
+        const sameHwidSeats = await this.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt, COUNT(DISTINCT last_ip) AS distinct_ips
+           FROM activations
+           WHERE project_id = ? AND machine_id = ? AND last_seen >= ?`
+        )
+          .bind(body.project_id, matchedActivation.machine_id, nowSec - 3600)
+          .first<{ cnt: number; distinct_ips: number }>();
+
+        if ((sameHwidSeats?.cnt ?? 0) >= 2 && (sameHwidSeats?.distinct_ips ?? 0) === 1) {
+          await this.logAudit(body.project_id, body.license_key, 'suspected_key_sharing', body.ip, {
+            reason: 'same_ip_duplicate_hwid',
+            activation_id: matchedActivation.id,
+            machine_id: matchedActivation.machine_id,
+            seats_with_hwid_1h: sameHwidSeats?.cnt ?? 2,
+            distinct_ips_1h: 1,
+            cooldown_triggered: false,
+          });
+        }
+      }
 
       if (hwidDrifted) {
         await this.logAudit(body.project_id, body.license_key, 'hwid_drift_accepted', body.ip, {
@@ -516,6 +616,25 @@ export class LicenseGate extends DurableObject<Env> {
         seat_number: activations.length + 1,
         max_machines: license.max_machines,
       });
+
+      // F5b: Log-only visibility when >= 2 seats share identical HWID JSON on a single IP in the 1h window
+      const sameHwidSeats = await this.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt, COUNT(DISTINCT last_ip) AS distinct_ips
+         FROM activations
+         WHERE project_id = ? AND machine_id = ? AND last_seen >= ?`
+      )
+        .bind(body.project_id, normalizedMachineId, nowSec - 3600)
+        .first<{ cnt: number; distinct_ips: number }>();
+
+      if ((sameHwidSeats?.cnt ?? 0) >= 2 && (sameHwidSeats?.distinct_ips ?? 0) === 1) {
+        await this.logAudit(body.project_id, body.license_key, 'suspected_key_sharing', body.ip, {
+          reason: 'same_ip_duplicate_hwid',
+          machine_id: normalizedMachineId,
+          seats_with_hwid_1h: sameHwidSeats?.cnt ?? 2,
+          distinct_ips_1h: 1,
+          cooldown_triggered: false,
+        });
+      }
     }
 
     // 5. Decrypt project signing private key and project asset encryption key from D1

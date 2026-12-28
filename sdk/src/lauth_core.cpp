@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,8 @@ struct lauth_client {
     uint8_t pk2_mask[32] = {0};
     uint8_t pk2_obf[32] = {0};
 
-    // Server-delivered asset decryption key stored XOR-masked in RAM
+    // Server-delivered asset decryption key stored XOR-masked in RAM (guarded by state_mu)
+    mutable std::mutex state_mu;
     bool has_asset_key = false;
     uint8_t ak_mask[32] = {0};
     uint8_t ak_obf[32] = {0};
@@ -49,7 +51,7 @@ struct lauth_client {
     HANDLE stop_event = nullptr;
     HANDLE monitor_thread = nullptr;
 
-    bool verified = false;
+    std::atomic<bool> verified{false};
     bool from_offline_cache = false;
     bool should_refresh = false;
     int64_t issued_at = 0;
@@ -69,6 +71,7 @@ namespace {
 static const uint8_t ASSET_MAGIC[8] = {0x4c, 0x41, 0x55, 0x54, 0x48, 0x31, 0x00, 0x00}; // "LAUTH1\0\0"
 
 void set_error(lauth_client* c, const char* code_id, const std::string& detail) {
+    std::lock_guard<std::mutex> lk(c->state_mu);
 #ifdef LAUTH_STRIP_ERROR_STRINGS
     (void)detail;
     c->last_error = code_id;
@@ -76,6 +79,11 @@ void set_error(lauth_client* c, const char* code_id, const std::string& detail) 
     (void)code_id;
     c->last_error = detail;
 #endif
+}
+
+void set_reason_error(lauth_client* c, const std::string& reason) {
+    std::lock_guard<std::mutex> lk(c->state_mu);
+    c->last_error = reason;
 }
 
 void copy_str(char* dst, size_t cap, const std::string& src) {
@@ -164,16 +172,19 @@ DWORD WINAPI integrity_monitor_proc(LPVOID param) {
             break;
         }
         if (!run_security_checks(c)) {
-            // Wipe in-memory asset key on background tamper detection
+            // F8: Synchronize key wipe / tamper state with state_mu (never held across Win32/HTTP calls)
             if (c->flags & LAUTH_FLAG_SILENT_DEGRADE) {
-                // Corrupt key material subtly so subsequent decryption fails silently
-                uint8_t noise[32];
+                uint8_t noise[32] = {0};
                 lauth::crypto::random_bytes(noise, sizeof(noise));
+                std::lock_guard<std::mutex> lk(c->state_mu);
                 std::memcpy(c->ak_obf, noise, 32);
+                lauth::crypto::secure_zero(noise, sizeof(noise));
             } else {
+                std::lock_guard<std::mutex> lk(c->state_mu);
                 lauth::crypto::secure_zero(c->ak_obf, sizeof(c->ak_obf));
+                lauth::crypto::secure_zero(c->ak_mask, sizeof(c->ak_mask));
                 c->has_asset_key = false;
-                c->verified = false;
+                c->verified.store(false, std::memory_order_release);
             }
             break;
         }
@@ -184,7 +195,8 @@ DWORD WINAPI integrity_monitor_proc(LPVOID param) {
 void fill_session_info(const lauth_client* c, lauth_session_info_t* out) {
     if (!c || !out) return;
     std::memset(out, 0, sizeof(*out));
-    out->verified = c->verified ? 1 : 0;
+    std::lock_guard<std::mutex> lk(c->state_mu);
+    out->verified = c->verified.load(std::memory_order_acquire) ? 1 : 0;
     out->from_offline_cache = c->from_offline_cache ? 1 : 0;
     out->should_refresh = c->should_refresh ? 1 : 0;
     out->issued_at = c->issued_at;
@@ -300,26 +312,41 @@ void activate_session(
     bool from_offline,
     bool should_refresh
 ) {
-    c->verified = true;
-    c->from_offline_cache = from_offline;
-    c->should_refresh = should_refresh;
-    c->issued_at = claims.iat;
-    c->refresh_after = claims.refresh_after;
-    c->expires_at = claims.exp;
-    c->token_payload_b64 = payload_b64;
-    c->token_signature_b64 = sig_b64;
-    c->token_kid = claims.kid;
-    c->entitlements_csv = claims.entitlements_csv;
-    c->feature_config_json = feature_config_json;
-    c->last_error.clear();
-
+    // Prepare masked key outside state_mu so CNG RNG is never invoked under lock
+    uint8_t new_mask[32] = {0};
+    uint8_t new_obf[32] = {0};
     if (asset_key_raw) {
-        store_masked_key(asset_key_raw, c->ak_mask, c->ak_obf);
-        c->has_asset_key = true;
-    } else {
-        lauth::crypto::secure_zero(c->ak_obf, sizeof(c->ak_obf));
-        c->has_asset_key = false;
+        store_masked_key(asset_key_raw, new_mask, new_obf);
     }
+
+    {
+        std::lock_guard<std::mutex> lk(c->state_mu);
+        c->from_offline_cache = from_offline;
+        c->should_refresh = should_refresh;
+        c->issued_at = claims.iat;
+        c->refresh_after = claims.refresh_after;
+        c->expires_at = claims.exp;
+        c->token_payload_b64 = payload_b64;
+        c->token_signature_b64 = sig_b64;
+        c->token_kid = claims.kid;
+        c->entitlements_csv = claims.entitlements_csv;
+        c->feature_config_json = feature_config_json;
+        c->last_error.clear();
+
+        if (asset_key_raw) {
+            std::memcpy(c->ak_mask, new_mask, 32);
+            std::memcpy(c->ak_obf, new_obf, 32);
+            c->has_asset_key = true;
+        } else {
+            lauth::crypto::secure_zero(c->ak_mask, sizeof(c->ak_mask));
+            lauth::crypto::secure_zero(c->ak_obf, sizeof(c->ak_obf));
+            c->has_asset_key = false;
+        }
+        c->verified.store(true, std::memory_order_release);
+    }
+
+    lauth::crypto::secure_zero(new_mask, sizeof(new_mask));
+    lauth::crypto::secure_zero(new_obf, sizeof(new_obf));
 }
 
 std::string build_hwid_json(const lauth::HwidInfo& h) {
@@ -358,7 +385,7 @@ lauth_status_t perform_online_verify(lauth_client* c, const std::string& license
     }
 
     if (chal_resp.status_code != 200) {
-        c->last_error = chal_json.get_string(LAUTH_STR("reason"), LAUTH_STR("denied"));
+        set_reason_error(c, chal_json.get_string(LAUTH_STR("reason"), LAUTH_STR("denied")));
         return LAUTH_ERR_DENIED;
     }
 
@@ -412,7 +439,7 @@ lauth_status_t perform_online_verify(lauth_client* c, const std::string& license
 
     if (verify_resp.status_code != 200 || env_json.get_string(LAUTH_STR("status")) != LAUTH_STR("ok")) {
         lauth::crypto::secure_zero(eph_priv, sizeof(eph_priv));
-        c->last_error = env_json.get_string(LAUTH_STR("reason"), LAUTH_STR("denied"));
+        set_reason_error(c, env_json.get_string(LAUTH_STR("reason"), LAUTH_STR("denied")));
         return LAUTH_ERR_DENIED;
     }
 
@@ -532,15 +559,15 @@ lauth_status_t perform_online_verify(lauth_client* c, const std::string& license
     int64_t watermark = (std::max)(server_time, local_now);
 
     if (c->flags & LAUTH_FLAG_ALLOW_OFFLINE_CACHE) {
-        std::string cached_ak = (c->flags & LAUTH_FLAG_NO_DISK_ASSET_KEY) ? "" : asset_key_b64;
-        std::string vault_json = std::string("{") +
-            lauth::json::escape_string(LAUTH_STR("payload")) + ":" + lauth::json::escape_string(payload_b64) + "," +
-            lauth::json::escape_string(LAUTH_STR("signature")) + ":" + lauth::json::escape_string(sig_b64) + "," +
-            lauth::json::escape_string(LAUTH_STR("asset_key")) + ":" + lauth::json::escape_string(cached_ak) + "," +
-            lauth::json::escape_string(LAUTH_STR("feature_config")) + ":" + feature_cfg_str + "," +
-            lauth::json::escape_string(LAUTH_STR("last_seen_time")) + ":" + std::to_string(watermark) + "}";
-        lauth::storage::save_vault(c->project_id, vault_json);
-        lauth::crypto::secure_zero(vault_json.data(), vault_json.size());
+        lauth::storage::VaultRecord rec;
+        rec.payload = payload_b64;
+        rec.signature = sig_b64;
+        rec.asset_key = asset_key_b64;
+        rec.feature_config = feature_cfg_str;
+        rec.last_seen_time = watermark;
+        bool persist_ak = (c->flags & LAUTH_FLAG_NO_DISK_ASSET_KEY) == 0;
+        lauth::storage::save_vault_record(c->project_id, rec, persist_ak);
+        if (!rec.asset_key.empty()) lauth::crypto::secure_zero(rec.asset_key.data(), rec.asset_key.size());
     }
     lauth::storage::update_time_watermark(c->project_id, watermark);
 
@@ -660,82 +687,86 @@ LAUTH_API lauth_status_t lauth_verify(
 
     // Step 1: Attempt offline DPAPI cache verification if enabled
     if (client->flags & LAUTH_FLAG_ALLOW_OFFLINE_CACHE) {
-        std::string vault_str;
-        if (lauth::storage::load_vault(client->project_id, vault_str)) {
-            lauth::json::Value vault_json;
-            bool parsed_ok = lauth::json::parse(vault_str, vault_json) && vault_json.is_object();
-            lauth::crypto::secure_zero(vault_str.data(), vault_str.size());
+        lauth::storage::VaultRecord vault_rec;
+        if (lauth::storage::load_vault_record(client->project_id, vault_rec)) {
+            int64_t vault_wm = vault_rec.last_seen_time;
+            int64_t reg_wm = lauth::storage::load_time_watermark(client->project_id);
+            int64_t watermark = (std::max)(vault_wm, reg_wm);
 
-            if (parsed_ok) {
-                int64_t vault_wm = vault_json.get_int(LAUTH_STR("last_seen_time"), 0);
-                int64_t reg_wm = lauth::storage::load_time_watermark(client->project_id);
-                int64_t watermark = (std::max)(vault_wm, reg_wm);
+            if ((client->flags & LAUTH_FLAG_STRICT_ANTI_ROLLBACK) && watermark > 0 && (now + 300 < watermark)) {
+                // [3] Clock rolled back below watermark: wipe cached vault immediately and force online verify
+                clock_rollback_detected = true;
+                lauth::storage::clear_vault(client->project_id);
+                set_error(client, "E_ROLLBACK", LAUTH_STR("Clock rollback detected"));
+            } else {
+                const bool no_disk_ak = (client->flags & LAUTH_FLAG_NO_DISK_ASSET_KEY) != 0;
+                std::vector<uint8_t> asset_key_raw;
+                bool ak_present = !no_disk_ak &&
+                                  !vault_rec.asset_key.empty() &&
+                                  lauth::crypto::from_base64url(vault_rec.asset_key, asset_key_raw) &&
+                                  asset_key_raw.size() == 32;
+                bool ak_ok = ak_present || no_disk_ak;
 
-                if ((client->flags & LAUTH_FLAG_STRICT_ANTI_ROLLBACK) && watermark > 0 && (now + 300 < watermark)) {
-                    // [3] Clock rolled back below watermark: wipe cached vault immediately and force online verify
-                    clock_rollback_detected = true;
-                    lauth::storage::clear_vault(client->project_id);
-                    set_error(client, "E_ROLLBACK", LAUTH_STR("Clock rollback detected"));
-                } else {
-                    std::string payload_b64 = vault_json.get_string(LAUTH_STR("payload"));
-                    std::string sig_b64 = vault_json.get_string(LAUTH_STR("signature"));
-                    std::string asset_key_b64 = vault_json.get_string(LAUTH_STR("asset_key"));
-                    std::string feature_cfg = "{}";
-                    if (const auto* fc = vault_json.get(LAUTH_STR("feature_config")); fc != nullptr) {
-                        feature_cfg = lauth::json::stringify(*fc);
-                    }
+                ParsedClaims claims;
+                if (ak_ok &&
+                    verify_token_cryptographically(
+                        client, vault_rec.payload, vault_rec.signature, "", now, claims) == LAUTH_OK) {
 
-                    std::vector<uint8_t> asset_key_raw;
-                    bool ak_present = !asset_key_b64.empty() &&
-                                      lauth::crypto::from_base64url(asset_key_b64, asset_key_raw) &&
-                                      asset_key_raw.size() == 32;
-                    bool ak_ok = ak_present || ((client->flags & LAUTH_FLAG_NO_DISK_ASSET_KEY) != 0);
+                    const uint8_t* ak_ptr = ak_present ? asset_key_raw.data() : nullptr;
 
-                    ParsedClaims claims;
-                    if (ak_ok &&
-                        verify_token_cryptographically(client, payload_b64, sig_b64, "", now, claims) == LAUTH_OK) {
-
-                        const uint8_t* ak_ptr = ak_present ? asset_key_raw.data() : nullptr;
-
-                        // Within soft-refresh period: pure offline launch (zero network call!)
-                        if (now < claims.refresh_after) {
-                            lauth::storage::update_time_watermark(client->project_id, now);
-                            activate_session(
-                                client, claims, payload_b64, sig_b64,
-                                ak_ptr, feature_cfg, true, false
-                            );
-                            if (!asset_key_raw.empty()) lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
-                            fill_session_info(client, out_info);
-                            return LAUTH_OK;
-                        }
-
-                        // Past soft-refresh (>24h) but within 7-day offline grace: try silent online renewal
-                        lauth_status_t online_st = perform_online_verify(client, license_key);
-                        if (online_st == LAUTH_OK) {
-                            if (!asset_key_raw.empty()) lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
-                            fill_session_info(client, out_info);
-                            return LAUTH_OK;
-                        }
-                        if (online_st == LAUTH_ERR_DENIED) {
-                            lauth::storage::clear_vault(client->project_id);
-                            if (!asset_key_raw.empty()) lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
-                            fill_session_info(client, out_info);
-                            return LAUTH_ERR_DENIED;
-                        }
-
+                    // Within soft-refresh period AND asset_key available (when disk cache is enabled): pure offline launch
+                    if (now < claims.refresh_after && ak_present) {
                         lauth::storage::update_time_watermark(client->project_id, now);
                         activate_session(
-                            client, claims, payload_b64, sig_b64,
-                            ak_ptr, feature_cfg, true, true
+                            client, claims, vault_rec.payload, vault_rec.signature,
+                            ak_ptr, vault_rec.feature_config, true, false
                         );
-                        if (!asset_key_raw.empty()) lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+                        lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+                        if (!vault_rec.asset_key.empty())
+                            lauth::crypto::secure_zero(vault_rec.asset_key.data(), vault_rec.asset_key.size());
                         fill_session_info(client, out_info);
                         return LAUTH_OK;
                     }
-                    if (!asset_key_raw.empty()) {
-                        lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+
+                    // Either past soft-refresh OR F7 cold start without disk asset_key:
+                    // ask server for a fresh token + in-RAM asset_key; fall back to offline token if network is down.
+                    lauth_status_t online_st = perform_online_verify(client, license_key);
+                    if (online_st == LAUTH_OK) {
+                        if (!asset_key_raw.empty())
+                            lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+                        if (!vault_rec.asset_key.empty())
+                            lauth::crypto::secure_zero(vault_rec.asset_key.data(), vault_rec.asset_key.size());
+                        fill_session_info(client, out_info);
+                        return LAUTH_OK;
                     }
+                    if (online_st == LAUTH_ERR_DENIED) {
+                        lauth::storage::clear_vault(client->project_id);
+                        if (!asset_key_raw.empty())
+                            lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+                        if (!vault_rec.asset_key.empty())
+                            lauth::crypto::secure_zero(vault_rec.asset_key.data(), vault_rec.asset_key.size());
+                        fill_session_info(client, out_info);
+                        return LAUTH_ERR_DENIED;
+                    }
+
+                    lauth::storage::update_time_watermark(client->project_id, now);
+                    activate_session(
+                        client, claims, vault_rec.payload, vault_rec.signature,
+                        ak_ptr, vault_rec.feature_config, true, now >= claims.refresh_after
+                    );
+                    if (!asset_key_raw.empty())
+                        lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+                    if (!vault_rec.asset_key.empty())
+                        lauth::crypto::secure_zero(vault_rec.asset_key.data(), vault_rec.asset_key.size());
+                    fill_session_info(client, out_info);
+                    return LAUTH_OK;
                 }
+                if (!asset_key_raw.empty()) {
+                    lauth::crypto::secure_zero(asset_key_raw.data(), asset_key_raw.size());
+                }
+            }
+            if (!vault_rec.asset_key.empty()) {
+                lauth::crypto::secure_zero(vault_rec.asset_key.data(), vault_rec.asset_key.size());
             }
         }
     }
@@ -751,7 +782,15 @@ LAUTH_API lauth_status_t lauth_verify(
 
 LAUTH_API lauth_status_t lauth_heartbeat(lauth_client_t* client) {
     if (!client) return LAUTH_ERR_INVALID_ARG;
-    if (!client->verified) return LAUTH_ERR_NOT_VERIFIED;
+
+    std::string payload_b64;
+    std::string sig_b64;
+    {
+        std::lock_guard<std::mutex> lk(client->state_mu);
+        if (!client->verified.load(std::memory_order_acquire)) return LAUTH_ERR_NOT_VERIFIED;
+        payload_b64 = client->token_payload_b64;
+        sig_b64 = client->token_signature_b64;
+    }
 
     bool integrity_ok = run_security_checks(client);
     int64_t now = static_cast<int64_t>(std::time(nullptr));
@@ -759,8 +798,8 @@ LAUTH_API lauth_status_t lauth_heartbeat(lauth_client_t* client) {
     std::string req = std::string("{") +
         lauth::json::escape_string(LAUTH_STR("project_id")) + ":" + lauth::json::escape_string(client->project_id) + "," +
         lauth::json::escape_string(LAUTH_STR("token")) + ":{" +
-            lauth::json::escape_string(LAUTH_STR("payload")) + ":" + lauth::json::escape_string(client->token_payload_b64) + "," +
-            lauth::json::escape_string(LAUTH_STR("signature")) + ":" + lauth::json::escape_string(client->token_signature_b64) + "}," +
+            lauth::json::escape_string(LAUTH_STR("payload")) + ":" + lauth::json::escape_string(payload_b64) + "," +
+            lauth::json::escape_string(LAUTH_STR("signature")) + ":" + lauth::json::escape_string(sig_b64) + "}," +
         lauth::json::escape_string(LAUTH_STR("hwid")) + ":" + build_hwid_json(client->hwid) + "," +
         lauth::json::escape_string(LAUTH_STR("integrity_ok")) + ":" + (integrity_ok ? "true" : "false") + "," +
         lauth::json::escape_string(LAUTH_STR("client_time")) + ":" + std::to_string(now) + "}";
@@ -774,11 +813,18 @@ LAUTH_API lauth_status_t lauth_heartbeat(lauth_client_t* client) {
     if (!lauth::json::parse(resp.body, j) || !j.is_object()) return LAUTH_ERR_NETWORK;
 
     if (resp.status_code != 200 || j.get_string(LAUTH_STR("status")) != LAUTH_STR("ok")) {
-        client->last_error = j.get_string(LAUTH_STR("reason"), LAUTH_STR("denied"));
+        std::string reason = j.get_string(LAUTH_STR("reason"), LAUTH_STR("denied"));
+        {
+            std::lock_guard<std::mutex> lk(client->state_mu);
+            client->last_error = reason;
+            if (resp.status_code == 403) {
+                client->verified.store(false, std::memory_order_release);
+                client->has_asset_key = false;
+                lauth::crypto::secure_zero(client->ak_obf, sizeof(client->ak_obf));
+                lauth::crypto::secure_zero(client->ak_mask, sizeof(client->ak_mask));
+            }
+        }
         if (resp.status_code == 403) {
-            client->verified = false;
-            client->has_asset_key = false;
-            lauth::crypto::secure_zero(client->ak_obf, sizeof(client->ak_obf));
             lauth::storage::clear_vault(client->project_id);
         }
         return LAUTH_ERR_DENIED;
@@ -786,7 +832,10 @@ LAUTH_API lauth_status_t lauth_heartbeat(lauth_client_t* client) {
 
     int64_t server_time = j.get_int(LAUTH_STR("server_time"), now);
     lauth::storage::update_time_watermark(client->project_id, (std::max)(server_time, now));
-    client->should_refresh = j.get_bool(LAUTH_STR("should_refresh"), false);
+    {
+        std::lock_guard<std::mutex> lk(client->state_mu);
+        client->should_refresh = j.get_bool(LAUTH_STR("should_refresh"), false);
+    }
     return LAUTH_OK;
 }
 
@@ -803,14 +852,23 @@ LAUTH_API lauth_status_t lauth_decrypt_asset(
     *out_plaintext = nullptr;
     *out_len = 0;
 
-    if (!client->verified || !client->has_asset_key) {
-        return LAUTH_ERR_NOT_VERIFIED;
-    }
     if (!run_security_checks(client)) {
         return (client->flags & LAUTH_FLAG_SILENT_DEGRADE) ? LAUTH_ERR_CRYPTO : LAUTH_ERR_INTEGRITY;
     }
 
+    uint8_t asset_key[32] = {0};
+    std::string token_kid;
+    {
+        std::lock_guard<std::mutex> lk(client->state_mu);
+        if (!client->verified.load(std::memory_order_acquire) || !client->has_asset_key) {
+            return LAUTH_ERR_NOT_VERIFIED;
+        }
+        unmask_key(client->ak_mask, client->ak_obf, asset_key);
+        token_kid = client->token_kid;
+    }
+
     if (blob_len < 36 || !lauth::crypto::constant_time_eq(encrypted_blob, ASSET_MAGIC, 8)) {
+        lauth::crypto::secure_zero(asset_key, sizeof(asset_key));
         return LAUTH_ERR_CRYPTO;
     }
 
@@ -819,11 +877,8 @@ LAUTH_API lauth_status_t lauth_decrypt_asset(
     const uint8_t* ct = encrypted_blob + 36;
     size_t ct_len = blob_len - 36;
 
-    uint8_t asset_key[32] = {0};
-    unmask_key(client->ak_mask, client->ak_obf, asset_key);
-
     // [8] Asset AAD is bound to both project_id and token kid so old-kid assets fail after rotation
-    std::string aad = LAUTH_STR("LAUTH-ASSET-V1:") + client->project_id + ":" + client->token_kid;
+    std::string aad = LAUTH_STR("LAUTH-ASSET-V1:") + client->project_id + ":" + token_kid;
     std::vector<uint8_t> pt;
     bool ok = lauth::crypto::aes256_gcm_decrypt(
         asset_key, iv,
@@ -868,14 +923,22 @@ LAUTH_API lauth_status_t lauth_server_compute(
     if (!client || !action || !input_json || !out_json_buf || out_buf_cap == 0) {
         return LAUTH_ERR_INVALID_ARG;
     }
-    if (!client->verified) return LAUTH_ERR_NOT_VERIFIED;
     if (!run_security_checks(client)) return LAUTH_ERR_INTEGRITY;
+
+    std::string payload_b64;
+    std::string sig_b64;
+    {
+        std::lock_guard<std::mutex> lk(client->state_mu);
+        if (!client->verified.load(std::memory_order_acquire)) return LAUTH_ERR_NOT_VERIFIED;
+        payload_b64 = client->token_payload_b64;
+        sig_b64 = client->token_signature_b64;
+    }
 
     std::string req = std::string("{") +
         lauth::json::escape_string(LAUTH_STR("project_id")) + ":" + lauth::json::escape_string(client->project_id) + "," +
         lauth::json::escape_string(LAUTH_STR("token")) + ":{" +
-            lauth::json::escape_string(LAUTH_STR("payload")) + ":" + lauth::json::escape_string(client->token_payload_b64) + "," +
-            lauth::json::escape_string(LAUTH_STR("signature")) + ":" + lauth::json::escape_string(client->token_signature_b64) + "}," +
+            lauth::json::escape_string(LAUTH_STR("payload")) + ":" + lauth::json::escape_string(payload_b64) + "," +
+            lauth::json::escape_string(LAUTH_STR("signature")) + ":" + lauth::json::escape_string(sig_b64) + "}," +
         lauth::json::escape_string(LAUTH_STR("hwid")) + ":" + build_hwid_json(client->hwid) + "," +
         lauth::json::escape_string(LAUTH_STR("input")) + ":" + std::string(input_json) + "}";
 

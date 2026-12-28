@@ -3,12 +3,20 @@ main = "src/index.ts"
 compatibility_date = "2025-03-01"
 compatibility_flags = ["nodejs_compat"]
 
+# IMPORTANT BEFORE PRODUCTION DEPLOY:
+# 1. Replace ALLOWED_ORIGINS with your real Cloudflare Pages / custom dashboard origin(s).
+# 2. Never set ALLOW_LOCAL_DEV_IP = "true" in production.
+# 3. ABUSE_AUTO_SUSPEND_THRESHOLD = "0" means suspected key sharing/leaks are logged & rate-limited
+#    (cooldown) only — licenses are NOT auto-suspended unless you explicitly set a positive threshold.
+# 4. Set real random (>=32 char) MASTER_ENCRYPTION_KEY and ADMIN_API_KEY via `wrangler secret put`.
 [vars]
 TOKEN_SOFT_REFRESH_SECONDS = "21600"
 TOKEN_HARD_EXPIRY_SECONDS = "43200"
 CHALLENGE_TTL_SECONDS = "60"
 KEY_ROTATION_GRACE_SECONDS = "0"
+COMPUTE_PER_LICENSE_PER_MINUTE = "30"
 ABUSE_FLAG_THRESHOLD = "5"
+ABUSE_COOLDOWN_SECONDS = "600"
 ABUSE_AUTO_SUSPEND_THRESHOLD = "0"
 ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 

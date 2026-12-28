@@ -119,6 +119,8 @@ export async function hkdfSha256(
 const KNOWN_INSECURE_DEV_SECRETS = new Set([
   'lauth-local-dev-master-key-9f3c7e2a8b1d4f60c5a9e2b7d4183f6a',
   'lauth-local-dev-admin-key-4c8a1e9f3b7d2056a4c9e1f8b3d7250a',
+  '7a4d91c8e503f2b6a18d7e42c9f053b16e8a4c2d9f7103b5e8a2c4f6d901b7e3',
+  '3e9b5c1f8a2d6047e1c9a5b3f8d27406a9c1e5b7d3f28064c1a9e7b5d3f10824',
 ]);
 
 export function isKnownInsecureDevSecret(secret: string | undefined): boolean {

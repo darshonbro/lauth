@@ -1,6 +1,7 @@
 #include "storage.h"
 #include "crypto_cng.h"
 #include "hwid.h"
+#include "json_min.h"
 #include "obfstr.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -248,6 +249,49 @@ bool load_vault(const std::string& project_id, std::string& out_plaintext_json) 
         }
     }
     return false;
+}
+
+bool save_vault_record(const std::string& project_id, const VaultRecord& record, bool persist_asset_key) {
+    // F7: Enforce at the storage boundary that asset_key stays "" when NO_DISK_ASSET_KEY is active
+    const std::string& persisted_ak = persist_asset_key ? record.asset_key : std::string();
+    const std::string& feature_cfg = record.feature_config.empty() ? std::string("{}") : record.feature_config;
+
+    std::string vault_json = std::string("{") +
+        json::escape_string(LAUTH_STR("payload")) + ":" + json::escape_string(record.payload) + "," +
+        json::escape_string(LAUTH_STR("signature")) + ":" + json::escape_string(record.signature) + "," +
+        json::escape_string(LAUTH_STR("asset_key")) + ":" + json::escape_string(persisted_ak) + "," +
+        json::escape_string(LAUTH_STR("feature_config")) + ":" + feature_cfg + "," +
+        json::escape_string(LAUTH_STR("last_seen_time")) + ":" + std::to_string(record.last_seen_time) + "}";
+
+    bool ok = save_vault(project_id, vault_json);
+    crypto::secure_zero(vault_json.data(), vault_json.size());
+    return ok;
+}
+
+bool load_vault_record(const std::string& project_id, VaultRecord& out_record) {
+    out_record = VaultRecord{};
+    std::string vault_str;
+    if (!load_vault(project_id, vault_str)) {
+        return false;
+    }
+
+    json::Value vault_json;
+    bool parsed_ok = json::parse(vault_str, vault_json) && vault_json.is_object();
+    crypto::secure_zero(vault_str.data(), vault_str.size());
+    if (!parsed_ok) {
+        return false;
+    }
+
+    out_record.payload = vault_json.get_string(LAUTH_STR("payload"));
+    out_record.signature = vault_json.get_string(LAUTH_STR("signature"));
+    out_record.asset_key = vault_json.get_string(LAUTH_STR("asset_key"));
+    out_record.last_seen_time = vault_json.get_int(LAUTH_STR("last_seen_time"), 0);
+    if (const auto* fc = vault_json.get(LAUTH_STR("feature_config")); fc != nullptr) {
+        out_record.feature_config = json::stringify(*fc);
+    } else {
+        out_record.feature_config = "{}";
+    }
+    return true;
 }
 
 bool clear_vault(const std::string& project_id) {

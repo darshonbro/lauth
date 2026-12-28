@@ -235,13 +235,24 @@ adminRoutes.post('/projects/:id/rotate-key', async (c) => {
     return c.json({ error: 'Project not found' }, 404);
   }
 
-  const countRow = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS cnt FROM project_keys WHERE project_id = ?`
+  // F4: Derive next kid suffix from the highest existing numeric suffix (immune to deleted rows)
+  const existingKeys = await c.env.DB.prepare(
+    `SELECT kid FROM project_keys WHERE project_id = ?`
   )
     .bind(id)
-    .first<{ cnt: number }>();
+    .all<{ kid: string }>();
 
-  const nextVersion = (countRow?.cnt ?? 1) + 1;
+  const kidPrefix = `${id}_k`;
+  let maxSuffix = 0;
+  for (const row of existingKeys.results ?? []) {
+    if (row.kid.startsWith(kidPrefix)) {
+      const n = Number.parseInt(row.kid.slice(kidPrefix.length), 10);
+      if (Number.isFinite(n) && n > maxSuffix) {
+        maxSuffix = n;
+      }
+    }
+  }
+  const nextVersion = maxSuffix + 1;
   const kid = `${id}_k${nextVersion}`;
   const nowSec = Math.floor(Date.now() / 1000);
 

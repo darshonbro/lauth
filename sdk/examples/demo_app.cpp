@@ -24,7 +24,10 @@ static void print_usage() {
         "  demo_app.exe --server <url> --project <id> --pubkey <b64url> --key <LICENSE-KEY>\n"
         "               [--secondary-pubkey <b64url>] [--tls-pin <sha256_hex_or_b64>]\n"
         "               [--asset <file.lauth>] [--clear-cache] [--compute]\n"
-        "               [--no-disk-key] [--anti-debug] [--simulate-future-watermark]\n"
+        "               [--no-disk-key] [--allow-disk-key] [--anti-debug] [--simulate-future-watermark]\n"
+        "               [--help]\n"
+        "Note: Passing flags=0 in lauth_config_t defaults to LAUTH_FLAG_DEFAULT\n"
+        "      (offline cache, strict anti-rollback, PE seal, no-disk-asset-key, anti-debug).\n"
     );
 }
 
@@ -39,12 +42,14 @@ int main(int argc, char** argv) {
     bool clear_cache = false;
     bool run_compute = false;
     bool no_disk_key = false;
+    bool allow_disk_key = false;
     bool anti_debug = false;
     bool sim_future_wm = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--server" && i + 1 < argc) server_url = argv[++i];
+        if (a == "--help" || a == "-h") { print_usage(); return 0; }
+        else if (a == "--server" && i + 1 < argc) server_url = argv[++i];
         else if (a == "--project" && i + 1 < argc) project_id = argv[++i];
         else if (a == "--pubkey" && i + 1 < argc) pubkey_b64 = argv[++i];
         else if (a == "--secondary-pubkey" && i + 1 < argc) pubkey2_b64 = argv[++i];
@@ -54,6 +59,7 @@ int main(int argc, char** argv) {
         else if (a == "--clear-cache") clear_cache = true;
         else if (a == "--compute") run_compute = true;
         else if (a == "--no-disk-key") no_disk_key = true;
+        else if (a == "--allow-disk-key") allow_disk_key = true;
         else if (a == "--anti-debug") anti_debug = true;
         else if (a == "--simulate-future-watermark") sim_future_wm = true;
     }
@@ -88,6 +94,7 @@ int main(int argc, char** argv) {
     }
 
     uint32_t flags = LAUTH_FLAG_DEFAULT;
+    if (allow_disk_key) flags &= ~static_cast<uint32_t>(LAUTH_FLAG_NO_DISK_ASSET_KEY);
     if (no_disk_key) flags |= LAUTH_FLAG_NO_DISK_ASSET_KEY;
     if (anti_debug) flags |= LAUTH_FLAG_ENABLE_ANTI_DEBUG;
 

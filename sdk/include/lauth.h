@@ -51,6 +51,7 @@ enum lauth_flags {
     LAUTH_FLAG_DEFAULT = LAUTH_FLAG_ALLOW_OFFLINE_CACHE |
                          LAUTH_FLAG_STRICT_ANTI_ROLLBACK |
                          LAUTH_FLAG_ENABLE_INTEGRITY_CHECK |
+                         LAUTH_FLAG_NO_DISK_ASSET_KEY |
                          LAUTH_FLAG_ENABLE_ANTI_DEBUG
 };
 
@@ -61,7 +62,7 @@ typedef struct lauth_config {
     const uint8_t* secondary_public_key_32; /* Optional 32-byte backup key for zero-downtime key rotation (or NULL) */
     const char* tls_spki_sha256_pin;        /* Optional 64-char hex or base64 SHA-256 of server cert SPKI (or NULL) */
     const char* client_version;             /* e.g. "1.0.0" */
-    uint32_t flags;                         /* Bitmask of lauth_flags */
+    uint32_t flags;                         /* Bitmask of lauth_flags; 0 (LAUTH_FLAG_NONE) defaults to LAUTH_FLAG_DEFAULT */
 } lauth_config_t;
 
 typedef struct lauth_session_info {

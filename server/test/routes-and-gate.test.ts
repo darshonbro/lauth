@@ -1105,4 +1105,312 @@ describe('L_AUTH API routes, Durable Objects & security controls', () => {
     expect(noOriginRes.status).toBe(200);
     expect(noOriginRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
+
+  it('enforces live D1 entitlements on /api/compute and /api/heartbeat immediately after downgrade (F1)', async () => {
+    const { env } = createTestHarness();
+    const { projectId, publicKeyB64, licenseKey } = await seedProjectAndLicense(env, {
+      projectId: 'live_ent_proj',
+      entitlements: ['standard', 'export'],
+    });
+    const adminHeaders = {
+      Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+      'X-LAUTH-Admin': '1',
+    };
+
+    const hwid = await makeHwid('ent-live-pc');
+    const c1 = await callApp(env, '/api/challenge', {
+      body: { project_id: projectId, license_key: licenseKey },
+    });
+    const eph = await makeClientX25519();
+    const v1 = await callApp(env, '/api/verify', {
+      body: {
+        project_id: projectId,
+        license_key: licenseKey,
+        nonce: String(c1.data.nonce),
+        client_eph_pub: eph.pubB64,
+        hwid,
+      },
+    });
+    expect(v1.status).toBe(200);
+    const b1 = await openResponseEnvelope<{ token: { payload: string; signature: string } }>(
+      v1.data as unknown as SealedEnvelope,
+      eph.privRaw,
+      eph.pubB64,
+      fromBase64Url(publicKeyB64),
+      projectId,
+      String(c1.data.nonce)
+    );
+
+    // Before downgrade: compute succeeds with 'export'
+    const beforeComp = await callApp(env, '/api/compute/derive-export-token', {
+      body: { project_id: projectId, token: b1.token, hwid, input: { target: 'v1' } },
+    });
+    expect(beforeComp.status).toBe(200);
+
+    // Downgrade entitlements in D1 (remove 'export') while old token is still unexpired
+    const patchRes = await callApp(env, '/api/admin/licenses/1', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: { entitlements: ['standard'] },
+    });
+    expect(patchRes.status).toBe(200);
+
+    // Old token must immediately get 403 missing_entitlement on /api/compute
+    const afterComp = await callApp(env, '/api/compute/derive-export-token', {
+      body: { project_id: projectId, token: b1.token, hwid, input: { target: 'v1' } },
+    });
+    expect(afterComp.status).toBe(403);
+    expect(afterComp.data.reason).toBe('missing_entitlement');
+
+    // /api/heartbeat reflects live D1 entitlements and flags should_refresh=true
+    const hb = await callApp(env, '/api/heartbeat', {
+      body: { project_id: projectId, token: b1.token, hwid },
+    });
+    expect(hb.status).toBe(200);
+    expect(hb.data.entitlements).toEqual(['standard']);
+    expect(hb.data.should_refresh).toBe(true);
+  });
+
+  it('enforces per-license compute quota without affecting other licenses (F2)', async () => {
+    const { env } = createTestHarness({ COMPUTE_PER_LICENSE_PER_MINUTE: '3' });
+    const { projectId, publicKeyB64, licenseKey: keyA } = await seedProjectAndLicense(env, {
+      projectId: 'quota_proj',
+      entitlements: ['standard', 'export'],
+    });
+    const adminHeaders = {
+      Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+      'X-LAUTH-Admin': '1',
+    };
+    const licBRes = await callApp(env, '/api/admin/licenses', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { project_id: projectId, max_machines: 1, entitlements: ['standard', 'export'] },
+    });
+    const keyB = (licBRes.data.license_keys as string[])[0];
+
+    const activate = async (key: string, seed: string) => {
+      const hwid = await makeHwid(seed);
+      const ch = await callApp(env, '/api/challenge', {
+        body: { project_id: projectId, license_key: key },
+      });
+      const eph = await makeClientX25519();
+      const ver = await callApp(env, '/api/verify', {
+        body: {
+          project_id: projectId,
+          license_key: key,
+          nonce: String(ch.data.nonce),
+          client_eph_pub: eph.pubB64,
+          hwid,
+        },
+      });
+      const bundle = await openResponseEnvelope<{ token: { payload: string; signature: string } }>(
+        ver.data as unknown as SealedEnvelope,
+        eph.privRaw,
+        eph.pubB64,
+        fromBase64Url(publicKeyB64),
+        projectId,
+        String(ch.data.nonce)
+      );
+      return { token: bundle.token, hwid };
+    };
+
+    const sessA = await activate(keyA, 'quota-host-a');
+    const sessB = await activate(keyB, 'quota-host-b');
+
+    // First 3 calls succeed, 4th (N+1) hits 429 compute_rate_limited
+    for (let i = 0; i < 3; i++) {
+      const r = await callApp(env, '/api/compute/derive-export-token', {
+        body: { project_id: projectId, token: sessA.token, hwid: sessA.hwid, input: { target: `t${i}` } },
+      });
+      expect(r.status).toBe(200);
+    }
+    const overLimit = await callApp(env, '/api/compute/derive-export-token', {
+      body: { project_id: projectId, token: sessA.token, hwid: sessA.hwid, input: { target: 't3' } },
+    });
+    expect(overLimit.status).toBe(429);
+    expect(overLimit.data.reason).toBe('compute_rate_limited');
+    expect(overLimit.headers.get('Retry-After')).toBeTruthy();
+
+    // License B on the same IP is completely unaffected
+    const otherRes = await callApp(env, '/api/compute/derive-export-token', {
+      body: { project_id: projectId, token: sessB.token, hwid: sessB.hwid, input: { target: 'tb' } },
+    });
+    expect(otherRes.status).toBe(200);
+  });
+
+  it('deduplicates challenge_denied audit rows to 1 per (license_key, reason) per hour across 100 calls (F3)', async () => {
+    const { env, sqlite } = createTestHarness();
+    const { projectId, licenseKey } = await seedProjectAndLicense(env, { projectId: 'dedupe_proj' });
+    const adminHeaders = {
+      Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+      'X-LAUTH-Admin': '1',
+    };
+
+    await callApp(env, '/api/admin/licenses/1', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: { status: 'revoked' },
+    });
+
+    // Send 100 challenge calls across 2 IPs (50 each, under 60/min IP limit so all 100 reach the handler)
+    for (let i = 0; i < 100; i++) {
+      const ip = i < 50 ? '198.51.100.71' : '198.51.100.72';
+      const r = await callApp(env, '/api/challenge', {
+        cfIp: ip,
+        body: { project_id: projectId, license_key: licenseKey },
+      });
+      expect(r.status).toBe(403);
+      expect(r.data.reason).toBe('license_denied');
+    }
+
+    const row = sqlite.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE event_type = 'challenge_denied' AND license_key = ?`)
+      .get(licenseKey) as { cnt: number };
+    expect(row.cnt).toBe(1);
+  });
+
+  it('derives unique next kid from max existing suffix even after deleting an old project_keys row (F4)', async () => {
+    const { env, sqlite } = createTestHarness();
+    const { projectId } = await seedProjectAndLicense(env, { projectId: 'rot_gap_proj' });
+    const adminHeaders = {
+      Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+      'X-LAUTH-Admin': '1',
+    };
+
+    // Rotate k1 -> k2
+    const r1 = await callApp(env, `/api/admin/projects/${projectId}/rotate-key`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { rotate_asset_key: true },
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.data.kid).toBe(`${projectId}_k2`);
+
+    // Delete retired k1 row so COUNT(*) drops back to 1
+    sqlite.db
+      .prepare(`DELETE FROM project_keys WHERE project_id = ? AND kid = ?`)
+      .run(projectId, `${projectId}_k1`);
+
+    // Rotate again -> must mint k3 (no UNIQUE collision on k2!)
+    const r2 = await callApp(env, `/api/admin/projects/${projectId}/rotate-key`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { rotate_asset_key: true },
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.data.kid).toBe(`${projectId}_k3`);
+  });
+
+  it('logs same-IP duplicate HWID sharing across 2 activations and triggers configurable cooldown at 3 distinct IPs (F5b)', async () => {
+    const { env, sqlite } = createTestHarness({ ABUSE_COOLDOWN_SECONDS: '90' });
+    const { projectId, licenseKey: key1 } = await seedProjectAndLicense(env, {
+      projectId: 'f5b_proj',
+    });
+    const adminHeaders = {
+      Authorization: `Bearer ${env.ADMIN_API_KEY}`,
+      'X-LAUTH-Admin': '1',
+    };
+    const lic2Res = await callApp(env, '/api/admin/licenses', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { project_id: projectId, max_machines: 1 },
+    });
+    const key2 = (lic2Res.data.license_keys as string[])[0];
+
+    // Part 1: Two distinct activations with identical HWID JSON on ONE IP -> log-only suspected_key_sharing
+    const sharedHwid = await makeHwid('same-ip-cloned-vm');
+    const singleIp = '203.0.113.55';
+    for (const k of [key1, key2]) {
+      const ch = await callApp(env, '/api/challenge', {
+        cfIp: singleIp,
+        body: { project_id: projectId, license_key: k },
+      });
+      expect(ch.status).toBe(200);
+      const ver = await callApp(env, '/api/verify', {
+        cfIp: singleIp,
+        body: {
+          project_id: projectId,
+          license_key: k,
+          nonce: String(ch.data.nonce),
+          client_eph_pub: (await makeClientX25519()).pubB64,
+          hwid: sharedHwid,
+        },
+      });
+      expect(ver.status).toBe(200);
+    }
+
+    const sameIpLogs = sqlite.db
+      .prepare(
+        `SELECT details_json FROM audit_logs WHERE project_id = ? AND event_type = 'suspected_key_sharing'`
+      )
+      .all(projectId) as Array<{ details_json: string }>;
+    expect(sameIpLogs.length).toBeGreaterThanOrEqual(1);
+    expect(sameIpLogs.some((r) => JSON.parse(r.details_json).reason === 'same_ip_duplicate_hwid')).toBe(
+      true
+    );
+
+    // Part 2: Cooldown fires at distinct_ips >= 3 with configurable ABUSE_COOLDOWN_SECONDS (90s), auto-suspend stays off
+    for (const ip of ['203.0.113.61', '203.0.113.62']) {
+      const ch = await callApp(env, '/api/challenge', {
+        cfIp: ip,
+        body: { project_id: projectId, license_key: key1 },
+      });
+      expect(ch.status).toBe(200);
+      const ver = await callApp(env, '/api/verify', {
+        cfIp: ip,
+        body: {
+          project_id: projectId,
+          license_key: key1,
+          nonce: String(ch.data.nonce),
+          client_eph_pub: (await makeClientX25519()).pubB64,
+          hwid: sharedHwid,
+        },
+      });
+      expect(ver.status).toBe(200);
+    }
+
+    // Now key1 has seen 3 distinct IPs (.55, .61, .62) -> next call immediately hits 429 cooldown (~90s)
+    const cooled = await callApp(env, '/api/challenge', {
+      cfIp: '203.0.113.62',
+      body: { project_id: projectId, license_key: key1 },
+    });
+    expect(cooled.status).toBe(429);
+    expect(cooled.data.reason).toBe('rate_limited');
+    expect(Number(cooled.data.retry_after)).toBeGreaterThan(60);
+
+    // Auto-suspend threshold remains 0 -> license is still active
+    const licRow = sqlite.db
+      .prepare(`SELECT status FROM licenses WHERE license_key = ?`)
+      .get(key1) as { status: string };
+    expect(licRow.status).toBe('active');
+  });
+
+  it('rejects retired plaintext .dev.vars secrets with 500 on admin routes (F6)', async () => {
+    const { env } = createTestHarness();
+    const oldAdminEnv = {
+      ...env,
+      ADMIN_API_KEY: '3e9b5c1f8a2d6047e1c9a5b3f8d27406a9c1e5b7d3f28064c1a9e7b5d3f10824',
+    };
+    const r1 = await callApp(oldAdminEnv, '/api/admin/projects', {
+      method: 'GET',
+      headers: {
+        'X-LAUTH-Admin': '1',
+        Authorization: `Bearer ${oldAdminEnv.ADMIN_API_KEY}`,
+      },
+    });
+    expect(r1.status).toBe(500);
+
+    const oldMasterEnv = {
+      ...env,
+      MASTER_ENCRYPTION_KEY: '7a4d91c8e503f2b6a18d7e42c9f053b16e8a4c2d9f7103b5e8a2c4f6d901b7e3',
+    };
+    const r2 = await callApp(oldMasterEnv, '/api/admin/projects', {
+      method: 'GET',
+      headers: {
+        'X-LAUTH-Admin': '1',
+        Authorization: `Bearer ${oldMasterEnv.ADMIN_API_KEY}`,
+      },
+    });
+    expect(r2.status).toBe(500);
+  });
 });

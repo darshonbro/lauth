@@ -6,11 +6,13 @@ import {
   encryptProjectAsset,
   generateEd25519KeyPair,
   generateLicenseKey,
+  isKnownInsecureDevSecret,
   openResponseEnvelope,
   randomBytes,
   sealResponseEnvelope,
   signLicenseToken,
   toBase64Url,
+  toHex,
   utf8ToBytes,
   verifyLicenseToken,
 } from '../src/crypto';
@@ -158,6 +160,19 @@ describe('L_AUTH cryptographic primitives & MITM defenses', () => {
     const key = generateLicenseKey('DEMO');
     expect(key).toMatch(/^DEMO-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   });
+
+  it('flags known/retired .dev.vars secrets via isKnownInsecureDevSecret (F6)', () => {
+    expect(
+      isKnownInsecureDevSecret('7a4d91c8e503f2b6a18d7e42c9f053b16e8a4c2d9f7103b5e8a2c4f6d901b7e3')
+    ).toBe(true);
+    expect(
+      isKnownInsecureDevSecret('3e9b5c1f8a2d6047e1c9a5b3f8d27406a9c1e5b7d3f28064c1a9e7b5d3f10824')
+    ).toBe(true);
+    expect(
+      isKnownInsecureDevSecret('lauth-local-dev-master-key-9f3c7e2a8b1d4f60c5a9e2b7d4183f6a')
+    ).toBe(true);
+    expect(isKnownInsecureDevSecret(toHex(randomBytes(32)))).toBe(false);
+  });
 });
 
 describe('Cloudflare Access RS256 JWT cryptographic verification', () => {
@@ -283,7 +298,7 @@ describe('Fuzzy HWID matching', () => {
     expect(res.matched).toBe(false);
   });
 
-  it('allows 2/2 match ONLY when stored baseline itself has 2 populated components ([4])', () => {
+  it('allows 2/2 match ONLY when stored baseline itself has 2 populated non-CPU components ([4]/F5a)', () => {
     const storedTwo = {
       machine_id: '5'.repeat(64),
       smbios: 'a'.repeat(64),
@@ -293,5 +308,39 @@ describe('Fuzzy HWID matching', () => {
     };
     const incomingTwo = { ...storedTwo, machine_id: '6'.repeat(64) };
     expect(matchHwid(storedTwo.machine_id, storedTwo, incomingTwo).matched).toBe(true);
+  });
+
+  it('rejects cpu + 1 unique component match and accepts cpu + 2 unique component match (F5a)', () => {
+    // cpu + 1 unique (smbios) against 4-component baseline -> rejected
+    const cpuPlusOne4 = {
+      machine_id: '7'.repeat(64),
+      smbios: base.smbios,
+      machine_guid: '9'.repeat(64),
+      disk: '8'.repeat(64),
+      cpu: base.cpu,
+    };
+    expect(matchHwid(base.machine_id, base, cpuPlusOne4).matched).toBe(false);
+
+    // cpu + 1 unique against a 2-component (smbios + cpu) baseline -> ALSO rejected (non-CPU < 2)
+    const storedCpuTwo = {
+      machine_id: '8'.repeat(64),
+      smbios: base.smbios,
+      machine_guid: '',
+      disk: '',
+      cpu: base.cpu,
+    };
+    expect(matchHwid(storedCpuTwo.machine_id, storedCpuTwo, storedCpuTwo).matched).toBe(false);
+
+    // cpu + 2 unique (smbios + machine_guid, disk changed) -> accepted (score=3, nonCpuScore=2)
+    const cpuPlusTwo = {
+      machine_id: '9'.repeat(64),
+      smbios: base.smbios,
+      machine_guid: base.machine_guid,
+      disk: 'e'.repeat(64),
+      cpu: base.cpu,
+    };
+    const okRes = matchHwid(base.machine_id, base, cpuPlusTwo);
+    expect(okRes.matched).toBe(true);
+    expect(okRes.score).toBe(3);
   });
 });

@@ -216,17 +216,16 @@ bool match_hwid(
     const std::string& exp_cpu,
     const HwidInfo& current
 ) {
-    if (!expected_machine_id.empty() && expected_machine_id == current.machine_id) {
-        return true;
-    }
-
     const std::string exp_arr[4] = {exp_smbios, exp_machine_guid, exp_disk, exp_cpu};
     const std::string cur_arr[4] = {current.smbios, current.machine_guid, current.disk, current.cpu};
 
     int stored_pop = 0;
     int incoming_pop = 0;
     int score = 0;
+    int non_cpu_score = 0;
     int comparable = 0;
+    bool cpu_both = (exp_arr[3].size() == 64 && cur_arr[3].size() == 64);
+
     for (int i = 0; i < 4; ++i) {
         bool e_ok = (exp_arr[i].size() == 64);
         bool c_ok = (cur_arr[i].size() == 64);
@@ -236,12 +235,21 @@ bool match_hwid(
             comparable++;
             if (exp_arr[i] == cur_arr[i]) {
                 score++;
+                if (i < 3) non_cpu_score++;
             }
         }
     }
+
     if (incoming_pop < 3 && stored_pop != 2) return false;
-    if (stored_pop == 2) return comparable == 2 && score == 2;
-    return comparable >= 3 && score >= 3;
+    // F5a: cpu is non-unique across same-CPU machines; require >= 2 matching non-CPU components
+    if (cpu_both && non_cpu_score < 2) return false;
+
+    if (!expected_machine_id.empty() && expected_machine_id == current.machine_id) {
+        return true;
+    }
+
+    if (stored_pop == 2) return comparable == 2 && score == 2 && (!cpu_both || non_cpu_score >= 2);
+    return comparable >= 3 && score >= 3 && (!cpu_both || non_cpu_score >= 2);
 }
 
 } // namespace lauth

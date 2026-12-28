@@ -10,12 +10,11 @@
 #include "../src/obfstr.h"
 #include "../src/storage.h"
 
-#include <cstdlib>
-#include <filesystem>
-
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -147,10 +146,17 @@ int main() {
         auto drifted = h;
         drifted.machine_id = std::string(64, '0');
         drifted.disk = std::string(64, 'f');
-        CHECK(lauth::match_hwid(h.machine_id, h.smbios, h.machine_guid, h.disk, h.cpu, drifted), "HWID 3/4 fuzzy drift accepted");
+        CHECK(lauth::match_hwid(h.machine_id, h.smbios, h.machine_guid, h.disk, h.cpu, drifted), "HWID 3/4 fuzzy drift (cpu + 2 unique) accepted");
 
         drifted.smbios = std::string(64, 'e');
-        CHECK(!lauth::match_hwid(h.machine_id, h.smbios, h.machine_guid, h.disk, h.cpu, drifted), "HWID 2/4 different PC rejected");
+        CHECK(!lauth::match_hwid(h.machine_id, h.smbios, h.machine_guid, h.disk, h.cpu, drifted), "HWID 2/4 (cpu + 1 unique) rejected (F5a)");
+
+        // F5a: 2-component (smbios + cpu) baseline also rejected because non-CPU matches < 2
+        lauth::HwidInfo cpu_plus_one_only = h;
+        cpu_plus_one_only.machine_guid = "";
+        cpu_plus_one_only.disk = "";
+        CHECK(!lauth::match_hwid(cpu_plus_one_only.machine_id, cpu_plus_one_only.smbios, "", "", cpu_plus_one_only.cpu, cpu_plus_one_only),
+              "F5a: 2-component (smbios + cpu) rejected (non-CPU < 2)");
     }
 
     // 5. Strict DPAPI Vault & Anti-Rollback Watermark (using LAUTH_VAULT_DIR inside temp)
@@ -250,6 +256,125 @@ int main() {
               "[2] Zeroed stamped_magic fails closed (returns false)");
         CHECK(!lauth::integrity::verify_seal_values(0x5345414Cu, fake_hash, fake_hash),
               "[2] Mismatched .text SHA-256 fails closed (returns false)");
+    }
+
+    // 12. F7 / F8 / F9: LAUTH_FLAG_NO_DISK_ASSET_KEY in LAUTH_FLAG_DEFAULT + vault persistence & offline restore
+    {
+        std::printf("[INFO] LAUTH_FLAG_DEFAULT = 0x%08X\n", static_cast<unsigned>(LAUTH_FLAG_DEFAULT));
+        CHECK((LAUTH_FLAG_DEFAULT & LAUTH_FLAG_NO_DISK_ASSET_KEY) != 0,
+              "F7: LAUTH_FLAG_DEFAULT includes LAUTH_FLAG_NO_DISK_ASSET_KEY");
+
+        auto tmp_vault = (std::filesystem::temp_directory_path() / "lauth_f7_vault_test").string();
+        _putenv_s("LAUTH_VAULT_DIR", tmp_vault.c_str());
+
+        const std::string proj = "f7_vault_proj";
+        const std::string kid = "f7_vault_proj_k1";
+        lauth::storage::clear_vault(proj);
+
+        // Generate a real Ed25519 keypair + valid signed token for this machine
+        uint8_t seed[32] = {0}, pub[32] = {0}, asset_key[32] = {0};
+        lauth::crypto::random_bytes(seed, sizeof(seed));
+        lauth::crypto::ed25519_public_from_seed(pub, seed);
+        lauth::crypto::random_bytes(asset_key, sizeof(asset_key));
+        std::string ak_b64 = lauth::crypto::to_base64url(asset_key, sizeof(asset_key));
+
+        auto h = lauth::collect_hwid(proj);
+        int64_t now = static_cast<int64_t>(std::time(nullptr));
+        std::string claims_json =
+            "{\"v\":1,\"jti\":\"jti-f7\",\"kid\":\"" + kid + "\",\"project_id\":\"" + proj +
+            "\",\"license_id\":1,\"machine_id\":\"" + h.machine_id +
+            "\",\"entitlements\":[\"pro\"],\"nonce\":\"nonce-f7\",\"iat\":" + std::to_string(now - 10) +
+            ",\"nbf\":" + std::to_string(now - 10) +
+            ",\"refresh_after\":" + std::to_string(now + 3600) +
+            ",\"exp\":" + std::to_string(now + 7200) + "}";
+        std::string payload_b64 = lauth::crypto::to_base64url(
+            reinterpret_cast<const uint8_t*>(claims_json.data()), claims_json.size());
+        std::string sig_input = "LAUTH-TOKEN-V1:" + payload_b64;
+        uint8_t sig_raw[64] = {0};
+        CHECK(lauth::crypto::ed25519_sign(
+                  sig_raw,
+                  reinterpret_cast<const uint8_t*>(sig_input.data()), sig_input.size(),
+                  seed, pub),
+              "F7: signed local test token");
+        std::string sig_b64 = lauth::crypto::to_base64url(sig_raw, sizeof(sig_raw));
+
+        // Build a valid LAUTH1 asset blob encrypted with asset_key + AAD "LAUTH-ASSET-V1:<proj>:<kid>"
+        const std::string secret_msg = "F7_RAM_ONLY_SECRET_PAYLOAD";
+        uint8_t iv[12] = {0}, tag[16] = {0};
+        lauth::crypto::random_bytes(iv, sizeof(iv));
+        std::string aad = "LAUTH-ASSET-V1:" + proj + ":" + kid;
+        std::vector<uint8_t> ct;
+        CHECK(lauth::crypto::aes256_gcm_encrypt(
+                  asset_key, iv,
+                  reinterpret_cast<const uint8_t*>(aad.data()), aad.size(),
+                  reinterpret_cast<const uint8_t*>(secret_msg.data()), secret_msg.size(),
+                  ct, tag),
+              "F7: encrypted LAUTH1 test asset");
+        static const uint8_t MAGIC[8] = {0x4c, 0x41, 0x55, 0x54, 0x48, 0x31, 0x00, 0x00};
+        std::vector<uint8_t> asset_blob;
+        asset_blob.insert(asset_blob.end(), MAGIC, MAGIC + 8);
+        asset_blob.insert(asset_blob.end(), iv, iv + 12);
+        asset_blob.insert(asset_blob.end(), tag, tag + 16);
+        asset_blob.insert(asset_blob.end(), ct.begin(), ct.end());
+
+        // Case A: Default flags (LAUTH_FLAG_NO_DISK_ASSET_KEY ON) -> vault.dat contains NO asset_key
+        lauth::storage::VaultRecord rec;
+        rec.payload = payload_b64;
+        rec.signature = sig_b64;
+        rec.asset_key = ak_b64;
+        rec.feature_config = "{\"mode\":\"test\"}";
+        rec.last_seen_time = now;
+        bool persist_default = (LAUTH_FLAG_DEFAULT & LAUTH_FLAG_NO_DISK_ASSET_KEY) == 0;
+        CHECK(lauth::storage::save_vault_record(proj, rec, persist_default), "F7: save vault with default flags");
+
+        lauth::storage::VaultRecord loaded_default;
+        CHECK(lauth::storage::load_vault_record(proj, loaded_default) && loaded_default.asset_key.empty(),
+              "F7: default flags vault contains NO asset_key on disk");
+
+        // F9 + F7 cold start with flags=0 (defaults to LAUTH_FLAG_DEFAULT) and offline server:
+        // verifies offline token but has no cached asset_key on disk -> decrypt_asset returns NOT_VERIFIED
+        lauth_config_t cfg_def = {};
+        cfg_def.api_base_url = "http://127.0.0.1:1";
+        cfg_def.project_id = proj.c_str();
+        cfg_def.public_key_32 = pub;
+        cfg_def.client_version = "2.0.0";
+        cfg_def.flags = 0; // F9: 0 defaults to LAUTH_FLAG_DEFAULT
+        lauth_client_t* c_def = lauth_create(&cfg_def);
+        CHECK(c_def != nullptr, "F9: lauth_create(flags=0) succeeds");
+        lauth_session_info_t info_def = {};
+        CHECK(lauth_verify(c_def, "TEST-AAAA-BBBB-CCCC-DDDD", &info_def) == LAUTH_OK && info_def.from_offline_cache == 1,
+              "F7: cold start with default flags falls back to offline token when unreachable");
+        uint8_t* pt_def = nullptr;
+        size_t pt_def_len = 0;
+        CHECK(lauth_decrypt_asset(c_def, asset_blob.data(), asset_blob.size(), &pt_def, &pt_def_len) == LAUTH_ERR_NOT_VERIFIED,
+              "F7: default flags has no disk asset_key after cold offline start");
+        lauth_destroy(c_def);
+
+        // Case B: Explicit LAUTH_FLAG_NO_DISK_ASSET_KEY OFF -> asset_key persisted & restored from DPAPI vault
+        uint32_t disk_key_flags = LAUTH_FLAG_DEFAULT & ~static_cast<uint32_t>(LAUTH_FLAG_NO_DISK_ASSET_KEY);
+        bool persist_explicit = (disk_key_flags & LAUTH_FLAG_NO_DISK_ASSET_KEY) == 0;
+        CHECK(lauth::storage::save_vault_record(proj, rec, persist_explicit), "F7: save vault with NO_DISK_ASSET_KEY off");
+
+        lauth::storage::VaultRecord loaded_disk;
+        CHECK(lauth::storage::load_vault_record(proj, loaded_disk) && loaded_disk.asset_key == ak_b64,
+              "F7: explicit flag off persists asset_key in DPAPI vault");
+
+        lauth_config_t cfg_disk = cfg_def;
+        cfg_disk.flags = disk_key_flags;
+        lauth_client_t* c_disk = lauth_create(&cfg_disk);
+        CHECK(c_disk != nullptr, "F7: lauth_create with NO_DISK_ASSET_KEY off succeeds");
+        lauth_session_info_t info_disk = {};
+        CHECK(lauth_verify(c_disk, "TEST-AAAA-BBBB-CCCC-DDDD", &info_disk) == LAUTH_OK && info_disk.from_offline_cache == 1,
+              "F7: offline launch restores session & asset_key from DPAPI vault");
+        uint8_t* pt_disk = nullptr;
+        size_t pt_disk_len = 0;
+        CHECK(lauth_decrypt_asset(c_disk, asset_blob.data(), asset_blob.size(), &pt_disk, &pt_disk_len) == LAUTH_OK &&
+                  pt_disk_len == secret_msg.size() &&
+                  std::memcmp(pt_disk, secret_msg.data(), pt_disk_len) == 0,
+              "F7: restored disk asset_key decrypts LAUTH1 asset in RAM");
+        lauth_secure_free(pt_disk, pt_disk_len);
+        lauth_destroy(c_disk);
+        lauth::storage::clear_vault(proj);
     }
 
     std::printf("\nAll native C++ SDK hardened cryptographic & platform tests PASSED!\n");

@@ -47,6 +47,41 @@ async function enforceIpRateLimit(env: Env, ip: string, limit = 60, windowSecond
   return res;
 }
 
+function resolveLiveEntitlements(
+  license: LicenseRow | null | undefined,
+  fallback: string[]
+): string[] {
+  if (license && typeof license.entitlements_json === 'string') {
+    try {
+      const parsed = JSON.parse(license.entitlements_json);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((x): x is string => typeof x === 'string');
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(fallback) ? fallback : [];
+}
+
+async function shouldWriteDeduplicatedAudit(
+  env: Env,
+  projectId: string,
+  licenseKey: string,
+  reason: string
+): Promise<boolean> {
+  const gateId = env.LICENSE_GATE.idFromName(`${projectId}:${licenseKey}`);
+  const gate = env.LICENSE_GATE.get(gateId);
+  const res = await gate.fetch('https://license-gate/audit-dedupe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  });
+  const data = (await res.json().catch(() => ({ should_log: true }))) as { should_log?: boolean };
+  return data.should_log !== false;
+}
+
 async function matchActivationBaseline(
   env: Env,
   licenseId: number,
@@ -191,18 +226,21 @@ clientRoutes.post('/challenge', async (c) => {
   }
 
   if (existing.status === 'revoked' || existing.status === 'suspended') {
-    await c.env.DB.prepare(
-      `INSERT INTO audit_logs (project_id, license_key, actor, event_type, ip_address, details_json, created_at)
-       VALUES (?, ?, 'client', 'challenge_denied', ?, ?, ?)`
-    )
-      .bind(
-        parsed.data.project_id,
-        parsed.data.license_key,
-        ip,
-        JSON.stringify({ reason: `license_${existing.status}` }),
-        nowSec
+    const reason = `license_${existing.status}`;
+    if (await shouldWriteDeduplicatedAudit(c.env, parsed.data.project_id, parsed.data.license_key, reason)) {
+      await c.env.DB.prepare(
+        `INSERT INTO audit_logs (project_id, license_key, actor, event_type, ip_address, details_json, created_at)
+         VALUES (?, ?, 'client', 'challenge_denied', ?, ?, ?)`
       )
-      .run();
+        .bind(
+          parsed.data.project_id,
+          parsed.data.license_key,
+          ip,
+          JSON.stringify({ reason }),
+          nowSec
+        )
+        .run();
+    }
     return c.json({ status: 'denied', reason: 'license_denied' }, 403);
   }
 
@@ -212,18 +250,20 @@ clientRoutes.post('/challenge', async (c) => {
         .bind(existing.id)
         .run();
     }
-    await c.env.DB.prepare(
-      `INSERT INTO audit_logs (project_id, license_key, actor, event_type, ip_address, details_json, created_at)
-       VALUES (?, ?, 'client', 'challenge_denied', ?, ?, ?)`
-    )
-      .bind(
-        parsed.data.project_id,
-        parsed.data.license_key,
-        ip,
-        JSON.stringify({ reason: 'license_expired' }),
-        nowSec
+    if (await shouldWriteDeduplicatedAudit(c.env, parsed.data.project_id, parsed.data.license_key, 'license_expired')) {
+      await c.env.DB.prepare(
+        `INSERT INTO audit_logs (project_id, license_key, actor, event_type, ip_address, details_json, created_at)
+         VALUES (?, ?, 'client', 'challenge_denied', ?, ?, ?)`
       )
-      .run();
+        .bind(
+          parsed.data.project_id,
+          parsed.data.license_key,
+          ip,
+          JSON.stringify({ reason: 'license_expired' }),
+          nowSec
+        )
+        .run();
+    }
     return c.json({ status: 'denied', reason: 'license_expired' }, 403);
   }
 
@@ -358,10 +398,18 @@ clientRoutes.post('/heartbeat', async (c) => {
     .bind(ip, nowSec, matchedAct.id)
     .run();
 
+  // F1: Resolve live entitlements from D1 (token claims only as fallback if row missing)
+  const liveEntitlements = resolveLiveEntitlements(license, claims.entitlements);
+  const tokenEntitlements = Array.isArray(claims.entitlements) ? claims.entitlements : [];
+  const entitlementsChanged =
+    liveEntitlements.length !== tokenEntitlements.length ||
+    liveEntitlements.some((ent, idx) => ent !== tokenEntitlements[idx]);
+
   return c.json({
     status: 'ok',
     license_status: license.status,
-    should_refresh: nowSec >= claims.refresh_after,
+    entitlements: liveEntitlements,
+    should_refresh: nowSec >= claims.refresh_after || entitlementsChanged,
     server_time: nowSec,
   });
 });
@@ -400,9 +448,24 @@ clientRoutes.post('/compute/:action', async (c) => {
     return c.json({ status: 'denied', reason: 'unknown_compute_action' }, 404);
   }
 
-  // H6: Enforce per-action entitlement authorization before executing protected compute
-  const entitlements = Array.isArray(claims.entitlements) ? claims.entitlements : [];
-  if (!entitlements.includes(requiredEntitlement)) {
+  // F2: Per-license compute quota via LicenseGate DO (in addition to per-IP limiter)
+  const gateId = c.env.LICENSE_GATE.idFromName(`${parsed.data.project_id}:${license.license_key}`);
+  const gate = c.env.LICENSE_GATE.get(gateId);
+  const quotaRes = await gate.fetch('https://license-gate/compute-quota', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  if (quotaRes.status === 429) {
+    const retryAfter = quotaRes.headers.get('Retry-After');
+    if (retryAfter) c.header('Retry-After', retryAfter);
+    const data = (await quotaRes.json().catch(() => ({}))) as Record<string, unknown>;
+    return c.json({ status: 'denied', reason: 'compute_rate_limited', ...data }, 429);
+  }
+
+  // F1 / H6: Enforce live D1 entitlements (not stale token claims) before protected compute
+  const liveEntitlements = resolveLiveEntitlements(license, claims.entitlements);
+  if (!liveEntitlements.includes(requiredEntitlement)) {
     return c.json({ status: 'denied', reason: 'missing_entitlement' }, 403);
   }
 
@@ -442,7 +505,7 @@ clientRoutes.post('/compute/:action', async (c) => {
       action,
       result: {
         export_signature: toHex(digest),
-        entitlements: claims.entitlements,
+        entitlements: liveEntitlements,
         computed_at: Math.floor(Date.now() / 1000),
       },
     });
